@@ -64,7 +64,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from susurra.audio import AudioLayer
+from susurra.audio import MAX_PAYLOAD, AudioLayer
 from susurra.config import FramingConfig
 
 logger = logging.getLogger("susurra.framing")
@@ -75,10 +75,9 @@ HEADER_LEN = HEADER_STRUCT.size  # 5
 FRAME_OVERHEAD = HEADER_LEN + CRC_STRUCT.size  # 7
 MAX_MSG_ID = 0xFFFF
 
-# chunk_payload_size (the DATA body) plus the 7-byte header must not exceed
-# audio.MAX_PAYLOAD (140), i.e. 140 - 7 = 133; expressed directly here to
-# match the wire-format doc without importing audio internals.
-MAX_CHUNK_BODY = 133
+# chunk_payload_size (the DATA body) plus the 7-byte frame overhead must not
+# exceed the audio layer's per-transmission cap: 140 - 7 = 133.
+MAX_CHUNK_BODY = MAX_PAYLOAD - FRAME_OVERHEAD
 
 
 class FrameType:
@@ -192,6 +191,7 @@ class FrameLink:
         self._partial: dict[int, _PartialMessage] = {}
         self._completed_cache: "deque[int]" = deque(maxlen=config.completed_cache_size)
 
+        self._started = threading.Event()
         self._stopped = threading.Event()
 
     # -- lifecycle ------------------------------------------------------------
@@ -199,6 +199,7 @@ class FrameLink:
     def start(self, on_message: Callable[[bytes, int], None]) -> None:
         self._on_message = on_message
         self.audio.start_listening(self._on_frame)
+        self._started.set()
 
     def stop(self) -> None:
         if self._stopped.is_set():
@@ -214,6 +215,18 @@ class FrameLink:
     # -- sender -----------------------------------------------------------------
 
     def send_message(self, payload: bytes, msg_id: Optional[int] = None) -> int:
+        # ACK/NACK reception rides on the audio listener registered by
+        # start(); without it every round would silently time out and the
+        # caller would get a TransportError only after
+        # retry_rounds * ack_timeout_s. Fail fast and clearly instead.
+        if not self._started.is_set():
+            raise RuntimeError(
+                "FrameLink.send_message called before start(); the link cannot "
+                "receive ACK/NACK frames until start() registers the audio listener"
+            )
+        if self._stopped.is_set():
+            raise RuntimeError("FrameLink.send_message called after stop()")
+
         if not payload:
             raise ValueError("payload must not be empty")
 

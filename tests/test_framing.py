@@ -311,6 +311,7 @@ def test_retry_exhaustion_raises_transport_error():
     cfg = fast_config(ack_timeout_s=0.05, retry_rounds=2)
     a = FrameLink(a_audio, cfg, name="a")
     b = FrameLink(b_audio, cfg, name="b")
+    a.start(lambda payload, msg_id: None)
     b.start(lambda payload, msg_id: None)
     try:
         with pytest.raises(TransportError):
@@ -351,6 +352,7 @@ def test_oversized_total_claim_is_rejected():
 def test_empty_payload_raises_value_error_no_transmission():
     a_audio, b_audio = make_fake_audio_pair()
     a = FrameLink(a_audio, fast_config(), name="a")
+    a.start(lambda payload, msg_id: None)
     try:
         with pytest.raises(ValueError):
             a.send_message(b"")
@@ -364,12 +366,42 @@ def test_oversized_payload_raises_value_error_no_transmission():
     a_audio, b_audio = make_fake_audio_pair()
     cfg = fast_config(chunk_payload_size=100, max_chunks=2)  # max 200 bytes
     a = FrameLink(a_audio, cfg, name="a")
+    a.start(lambda payload, msg_id: None)
     try:
         with pytest.raises(ValueError):
             a.send_message(bytes(500))
         assert a_audio.sent_log == []
     finally:
         a.stop()
+        b_audio.stop()
+
+
+def test_send_message_before_start_raises_runtime_error_no_transmission():
+    a_audio, b_audio = make_fake_audio_pair()
+    a = FrameLink(a_audio, fast_config(), name="a")
+    try:
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match="before start"):
+            a.send_message(b"hello")
+        # Fails fast: no ack_timeout_s wait, and nothing hit the air.
+        assert time.monotonic() - start < 0.1
+        assert a_audio.sent_log == []
+    finally:
+        a.stop()
+        b_audio.stop()
+
+
+def test_send_message_after_stop_raises_runtime_error_no_transmission():
+    a_audio, b_audio = make_fake_audio_pair()
+    a = FrameLink(a_audio, fast_config(), name="a")
+    a.start(lambda payload, msg_id: None)
+    a.stop()
+    try:
+        with pytest.raises(RuntimeError, match="after stop"):
+            a.send_message(b"hello")
+        assert a_audio.sent_log == []
+    finally:
+        a.stop()  # idempotent
         b_audio.stop()
 
 
