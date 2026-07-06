@@ -14,15 +14,15 @@ from __future__ import annotations
 import argparse
 import functools
 import logging
-import sys
 
 import anyio
 
-from susurra.audio import AudioLayer, GgwaveAudio
-from susurra.config import AudioConfig, FramingConfig
+from susurra.audio import AudioLayer
+from susurra.config import FramingConfig
+from susurra.console import add_audio_args, build_audio, configure_logging, load_secret_or_exit
 from susurra.demo_tools import build_demo_server
 from susurra.framing import FrameLink
-from susurra.security import SecureChannel, derive_key, load_secret
+from susurra.security import SecureChannel, derive_key
 from susurra.transport import susurra_transport
 
 logger = logging.getLogger("susurra.server")
@@ -51,7 +51,6 @@ async def run_server(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """The `susurra-server` argument parser (factored out for testing)."""
-    defaults = AudioConfig()
     parser = argparse.ArgumentParser(
         prog="susurra-server",
         description="Serve the Susurra demo MCP tools (btc_price, weather) over sound.",
@@ -61,48 +60,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="require an operator keypress to approve each tool call before it runs",
     )
-    parser.add_argument(
-        "--protocol",
-        type=int,
-        default=defaults.protocol_id,
-        help=f"ggwave protocol id (default: {defaults.protocol_id})",
-    )
-    parser.add_argument(
-        "--volume",
-        type=int,
-        default=defaults.volume,
-        help=f"ggwave transmit volume (default: {defaults.volume})",
-    )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="enable DEBUG logging",
-    )
+    add_audio_args(parser)
     return parser
-
-
-def _configure_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
 
 
 def main() -> None:
     """Console entry point: `susurra-server`."""
     args = build_arg_parser().parse_args()
-    _configure_logging(args.verbose)
+    configure_logging(args.verbose)
 
-    try:
-        secret = load_secret()
-    except RuntimeError as exc:
-        print(f"susurra-server: {exc}", file=sys.stderr)
-        raise SystemExit(1) from exc
-
+    secret = load_secret_or_exit("susurra-server")
     key = derive_key(secret)
-    audio = GgwaveAudio(AudioConfig(protocol_id=args.protocol, volume=args.volume))
+    audio = build_audio(args)
 
     print("susurra-demo server: tools = btc_price, weather")
     print(f"approval mode: {'ON' if args.approve else 'off'}")
