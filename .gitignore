@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Never commit markdown, planning, or Claude files
+*.md
+CLAUDE.md
+.claude/
+.superpowers/
+
+# Audio artifacts and local secrets
+*.wav
+.susurra-secret
+.env

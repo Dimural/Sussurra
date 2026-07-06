@@ -1,0 +1,26 @@
+[project]
+name = "susurra"
+version = "0.1.0"
+description = "An authenticated MCP transport that carries real tool calls over sound"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "ggwave>=0.4.2",
+    "sounddevice>=0.5",
+    "mcp>=1,<2",
+    "anthropic>=0.40",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["susurra"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
