@@ -12,9 +12,9 @@ identical versions of this code to decompress correctly.
 from __future__ import annotations
 
 
-# Phrase table: 21 common MCP/JSON-RPC boilerplate strings (as bytes).
+# Phrase table: 22 common MCP/JSON-RPC boilerplate strings (as bytes).
 # Order in this tuple is the wire format; token for phrase[i] is 0x01 + i.
-# Tokens 0x01–0x15 (21 tokens) encode phrases 0–20.
+# Tokens 0x01–0x16 (22 tokens) encode phrases 0–21.
 # NEVER add, remove, or reorder entries — it breaks wire compatibility.
 PHRASES: tuple[bytes, ...] = (
     b'"jsonrpc":"2.0","id":',
@@ -47,6 +47,18 @@ _TOKENS = bytes(0x01 + i for i in range(len(PHRASES)))
 # Precompute mapping from token byte to phrase for decompression
 _TOKEN_TO_PHRASE = {_TOKENS[i]: PHRASES[i] for i in range(len(PHRASES))}
 
+# Substitution order for compress: longest phrase first, so overlapping
+# phrases resolve deterministically (e.g. phrase 0 contains phrase 1 as a
+# prefix; the longer one must win). This is a sorted *view* only — PHRASES
+# itself keeps its tuple order because that order is the wire format.
+_PHRASES_BY_LENGTH: tuple[tuple[bytes, int], ...] = tuple(
+    sorted(
+        ((PHRASES[i], _TOKENS[i]) for i in range(len(PHRASES))),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+)
+
 
 def compress(data: bytes) -> bytes:
     """Compress JSON-RPC message by replacing boilerplate phrases.
@@ -66,9 +78,9 @@ def compress(data: bytes) -> bytes:
             # Control byte found: use raw fallback
             return bytes([0x00]) + data
 
-    # Try substitution: replace phrases with tokens, longest first
+    # Try substitution: replace phrases with tokens, longest phrase first
     body = data
-    for phrase, token in zip(PHRASES, _TOKENS):
+    for phrase, token in _PHRASES_BY_LENGTH:
         body = body.replace(phrase, bytes([token]))
 
     # Check if substitution actually saved space (strictly shrinks)

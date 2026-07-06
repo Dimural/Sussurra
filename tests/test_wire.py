@@ -270,19 +270,34 @@ def test_phrase_table_token_range():
 
 def test_substitution_longest_phrase_first():
     """If a phrase is a substring of another, the longer one is substituted first."""
-    # Phrase 1 is "jsonrpc":"2.0",
-    # Phrase 0 is "jsonrpc":"2.0","id":
-    # Phrase 0 includes Phrase 1, so Phrase 0 should match first.
-
-    # Build a string with the longer phrase
+    # Phrase 1 (token 0x02) is "jsonrpc":"2.0",
+    # Phrase 0 (token 0x01) is "jsonrpc":"2.0","id":
+    # Phrase 0 contains Phrase 1 as a prefix, so on input containing Phrase 0's
+    # full text, the longer phrase's token (0x01) must win.
     json_str = '{"jsonrpc":"2.0","id":1}'
     data = json_str.encode("utf-8")
 
     compressed = compress(data)
-    decompressed = decompress(compressed)
+    assert compressed[0] == 0x01  # substitution path taken
+    body = compressed[1:]
 
-    # Must decompress to original
-    assert decompressed == data
+    # The longer phrase's token was used...
+    assert b"\x01" in body
+    # ...and NOT the shorter phrase's token followed by the '"id":' remainder.
+    assert b'\x02"id":' not in body
+
+    # Second overlapping pair: phrase 14 (token 0x0f, the inputSchema phrase)
+    # contains phrase 17 (token 0x12, "type":"object") as a substring.
+    data2 = b'{"inputSchema":{"type":"object","properties":{"x":{"type":"string"}}}}'
+    compressed2 = compress(data2)
+    assert compressed2[0] == 0x01
+    body2 = compressed2[1:]
+    assert b"\x0f" in body2  # longer phrase's token won
+    assert b"\x12" not in body2  # shorter phrase never matched inside the longer one
+
+    # Round trips still hold
+    assert decompress(compressed) == data
+    assert decompress(compressed2) == data2
 
 
 # ---------------------------------------------------------------------------
