@@ -32,7 +32,7 @@ from susurra.audio import AudioLayer
 from susurra.config import FramingConfig
 from susurra.console import add_audio_args, build_audio, configure_logging, load_secret_or_exit
 from susurra.framing import FrameLink
-from susurra.security import SecureChannel, derive_key
+from susurra.security import ROLE_CLIENT, SecureChannel, derive_key
 from susurra.transport import susurra_transport
 
 DEFAULT_CLIENT_NAME = "susurra-client"
@@ -48,7 +48,7 @@ async def connect(
 ):
     """Assemble the cold-side stack over `audio` and yield a ready session.
 
-    Builds `FrameLink` -> `SecureChannel(name=client_name)` ->
+    Builds `FrameLink` -> `SecureChannel(role="client", name=client_name)` ->
     `susurra_transport`, opens a stock `mcp.ClientSession` on top, and
     performs `await session.initialize()` before yielding -- callers get a
     session that is immediately ready for `list_tools()`/`call_tool()`.
@@ -56,7 +56,7 @@ async def connect(
     """
     framing_config = framing_config or FramingConfig()
     link = FrameLink(audio, framing_config, name=client_name)
-    channel = SecureChannel(link, key, name=client_name)
+    channel = SecureChannel(link, key, role=ROLE_CLIENT, name=client_name)
 
     async with susurra_transport(channel) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:

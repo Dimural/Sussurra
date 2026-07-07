@@ -21,6 +21,10 @@ from susurra.config import FramingConfig
 from susurra.framing import FrameLink, FrameType, TransportError, pack_frame, unpack_frame
 from susurra import security
 from susurra.security import (
+    DIRECTION_CLIENT_TO_SERVER,
+    DIRECTION_SERVER_TO_CLIENT,
+    ROLE_CLIENT,
+    ROLE_SERVER,
     AuthenticationError,
     SecureChannel,
     derive_key,
@@ -41,10 +45,27 @@ OTHER_KEY = derive_key("a-different-passphrase")
 
 
 def test_seal_open_round_trip():
-    envelope = seal(KEY, msg_id=42, counter=1000, plaintext=b"hello world")
-    counter, plaintext = open_envelope(KEY, msg_id=42, envelope=envelope)
+    envelope = seal(
+        KEY, msg_id=42, counter=1000, plaintext=b"hello world", direction=DIRECTION_CLIENT_TO_SERVER
+    )
+    counter, plaintext = open_envelope(
+        KEY, msg_id=42, envelope=envelope, direction=DIRECTION_CLIENT_TO_SERVER
+    )
     assert counter == 1000
     assert plaintext == b"hello world"
+
+
+def test_open_envelope_rejects_wrong_direction():
+    """The core of the direction-separation fix at the pure-helper level: a
+    tag sealed for one direction must not verify for the other -- this is
+    what makes a reflected client->server frame fail when replayed back at
+    the client (see test_reflection_attack_rejected_and_counter_not_advanced).
+    """
+    envelope = seal(
+        KEY, msg_id=1, counter=1, plaintext=b"hello", direction=DIRECTION_CLIENT_TO_SERVER
+    )
+    with pytest.raises(AuthenticationError):
+        open_envelope(KEY, msg_id=1, envelope=envelope, direction=DIRECTION_SERVER_TO_CLIENT)
 
 
 @pytest.mark.parametrize(
@@ -59,22 +80,28 @@ def test_seal_open_round_trip():
     ],
 )
 def test_tampering_any_byte_is_detected(byte_index):
-    envelope = bytearray(seal(KEY, msg_id=7, counter=5, plaintext=b"payload-bytes"))
+    envelope = bytearray(
+        seal(KEY, msg_id=7, counter=5, plaintext=b"payload-bytes", direction=DIRECTION_CLIENT_TO_SERVER)
+    )
     envelope[byte_index] ^= 0xFF
     with pytest.raises(AuthenticationError):
-        open_envelope(KEY, msg_id=7, envelope=bytes(envelope))
+        open_envelope(KEY, msg_id=7, envelope=bytes(envelope), direction=DIRECTION_CLIENT_TO_SERVER)
 
 
 def test_wrong_msg_id_is_rejected():
-    envelope = seal(KEY, msg_id=1, counter=1, plaintext=b"bound-to-msg-id")
+    envelope = seal(
+        KEY, msg_id=1, counter=1, plaintext=b"bound-to-msg-id", direction=DIRECTION_CLIENT_TO_SERVER
+    )
     with pytest.raises(AuthenticationError):
-        open_envelope(KEY, msg_id=2, envelope=envelope)
+        open_envelope(KEY, msg_id=2, envelope=envelope, direction=DIRECTION_CLIENT_TO_SERVER)
 
 
 def test_wrong_key_is_rejected():
-    envelope = seal(KEY, msg_id=1, counter=1, plaintext=b"secret stuff")
+    envelope = seal(
+        KEY, msg_id=1, counter=1, plaintext=b"secret stuff", direction=DIRECTION_CLIENT_TO_SERVER
+    )
     with pytest.raises(AuthenticationError):
-        open_envelope(OTHER_KEY, msg_id=1, envelope=envelope)
+        open_envelope(OTHER_KEY, msg_id=1, envelope=envelope, direction=DIRECTION_CLIENT_TO_SERVER)
 
 
 @pytest.mark.parametrize(
@@ -83,7 +110,7 @@ def test_wrong_key_is_rejected():
 )
 def test_too_short_envelope_rejected_without_crash(envelope):
     with pytest.raises(AuthenticationError):
-        open_envelope(KEY, msg_id=1, envelope=envelope)
+        open_envelope(KEY, msg_id=1, envelope=envelope, direction=DIRECTION_CLIENT_TO_SERVER)
 
 
 def test_derive_key_deterministic_and_32_bytes():
@@ -124,9 +151,11 @@ def test_load_secret_raises_clear_error_when_neither_present(monkeypatch, tmp_pa
 
 
 def secure_pair(cfg: FramingConfig, key_a: bytes = KEY, key_b: bytes = KEY):
+    """A linked (client, server) SecureChannel pair -- `a` is always the
+    client role, `b` the server role, so their tags verify each other."""
     a_audio, b_audio = make_fake_audio_pair()
-    a = SecureChannel(FrameLink(a_audio, cfg, name="a"), key_a, name="a")
-    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), key_b, name="b")
+    a = SecureChannel(FrameLink(a_audio, cfg, name="a"), key_a, role=ROLE_CLIENT, name="a")
+    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), key_b, role=ROLE_SERVER, name="b")
     return a_audio, b_audio, a, b
 
 
@@ -270,6 +299,59 @@ def test_replay_attack_rejected_by_counter():
         attacker.stop()
 
 
+# 8b. Reflection attack: a captured client->server frame replayed at the
+#     client itself must fail (direction separation), and must not poison
+#     the client's own replay-protection counter -------------------------------
+
+
+def test_reflection_attack_rejected_and_counter_not_advanced():
+    """An acoustic attacker can record a legitimate client->server frame and
+    play it back into the client's own microphone. Before direction
+    separation, the tag still verified (same key/msg_id/counter/plaintext),
+    the reflected frame's counter -- an independent value from what the
+    client's rx side is tracking -- could exceed the client's
+    `last_seen_rx` and get accepted, permanently advancing it past every
+    future genuine server reply (a session-killing DoS). With direction
+    separation, the client only accepts frames tagged with the server's
+    direction, so the reflected (client-direction-tagged) frame fails tag
+    verification and is dropped before the counter is ever touched.
+    """
+    cfg = fast_config()
+    a_audio, b_audio, a, b = secure_pair(cfg)  # a = client, b = server
+    a_received = []
+    a.start(lambda p: a_received.append(p))
+    b.start(lambda p: None)
+    attacker = _attacker_link_into(a_audio, cfg, seed=3)
+    try:
+        a.send_message(b"client-to-server-secret")  # blocks until b's ACK
+
+        data_frames = [
+            f for f in (unpack_frame(r) for r in a_audio.sent_log) if f and f.type == FrameType.DATA
+        ]
+        assert len(data_frames) == 1  # short message fits in one chunk
+        captured_msg_id = data_frames[0].msg_id
+        captured_envelope = data_frames[0].body
+
+        last_seen_rx_before = a.last_seen_rx
+        rejected_before = a.rejected_count
+
+        # Reflect the captured frame back at `a` (the client) via a rogue
+        # transmitter injecting straight into a_audio's receiver.
+        try:
+            attacker.send_message(captured_envelope, msg_id=captured_msg_id)
+        except TransportError:
+            pass  # no return path for the ACK; the injection still happened
+        time.sleep(0.3)
+
+        assert a_received == []
+        assert a.rejected_count > rejected_before
+        assert a.last_seen_rx == last_seen_rx_before
+    finally:
+        a.stop()
+        b.stop()
+        attacker.stop()
+
+
 # 9. Forgery: well-framed but unsigned/garbage payload -------------------------
 
 
@@ -301,8 +383,8 @@ def test_tampered_payload_byte_rejected():
     cfg = fast_config()
     a_audio, b_audio = make_fake_audio_pair()
     a_tampering = _TamperOnceAudioLayer(a_audio, byte_offset=security.COUNTER_SIZE)  # first plaintext byte
-    a = SecureChannel(FrameLink(a_tampering, cfg, name="a"), KEY, name="a")
-    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), KEY, name="b")
+    a = SecureChannel(FrameLink(a_tampering, cfg, name="a"), KEY, role=ROLE_CLIENT, name="a")
+    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), KEY, role=ROLE_SERVER, name="b")
     received = []
     a.start(lambda p: None)
     b.start(lambda p: received.append(p))
@@ -342,21 +424,27 @@ def test_stale_counter_equal_to_last_accepted_rejected():
     cfg = fast_config()
     a_audio, b_audio = make_fake_audio_pair()
     a_link = FrameLink(a_audio, cfg, name="a")
-    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), KEY, name="b")
+    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), KEY, role=ROLE_SERVER, name="b")
     received = []
     got = threading.Event()
     b.start(lambda p: (received.append(p), got.set()))
     a_link.start(lambda *_: None)
     try:
         stale_counter = int(time.time())
-        env1 = seal(KEY, msg_id=1, counter=stale_counter, plaintext=b"one")
+        env1 = seal(
+            KEY, msg_id=1, counter=stale_counter, plaintext=b"one",
+            direction=DIRECTION_CLIENT_TO_SERVER,
+        )
         a_link.send_message(env1, msg_id=1)
         assert got.wait(timeout=2.0)
         assert received == [b"one"]
 
         got.clear()
         received.clear()
-        env2 = seal(KEY, msg_id=2, counter=stale_counter, plaintext=b"two")  # same counter value
+        env2 = seal(
+            KEY, msg_id=2, counter=stale_counter, plaintext=b"two",
+            direction=DIRECTION_CLIENT_TO_SERVER,
+        )  # same counter value
         a_link.send_message(env2, msg_id=2)
         time.sleep(0.3)
         assert received == []
@@ -372,7 +460,7 @@ def test_stale_counter_equal_to_last_accepted_rejected():
 def test_counter_survives_simulated_restart(monkeypatch):
     cfg = fast_config()
     a_audio, b_audio = make_fake_audio_pair()
-    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), KEY, name="b")
+    b = SecureChannel(FrameLink(b_audio, cfg, name="b"), KEY, role=ROLE_SERVER, name="b")
     received = []
     got = threading.Event()
     b.start(lambda p: (received.append(p), got.set()))
@@ -380,7 +468,7 @@ def test_counter_survives_simulated_restart(monkeypatch):
     fake_now = [1_700_000_000.0]
     monkeypatch.setattr(security.time, "time", lambda: fake_now[0])
 
-    a1 = SecureChannel(FrameLink(a_audio, cfg, name="a1"), KEY, name="a1")
+    a1 = SecureChannel(FrameLink(a_audio, cfg, name="a1"), KEY, role=ROLE_CLIENT, name="a1")
     a2 = None
     try:
         a1.start(lambda p: None)
@@ -396,7 +484,7 @@ def test_counter_survives_simulated_restart(monkeypatch):
 
         got.clear()
         received.clear()
-        a2 = SecureChannel(FrameLink(a_audio, cfg, name="a2"), KEY, name="a2")
+        a2 = SecureChannel(FrameLink(a_audio, cfg, name="a2"), KEY, role=ROLE_CLIENT, name="a2")
         a2.start(lambda p: None)
         a2.send_message(b"after-restart")
         assert got.wait(timeout=2.0)
