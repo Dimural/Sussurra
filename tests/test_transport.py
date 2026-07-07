@@ -29,7 +29,7 @@ from mcp.shared.message import SessionMessage
 
 from susurra.config import FramingConfig
 from susurra.framing import FrameLink, TransportError
-from susurra.security import SecureChannel, derive_key
+from susurra.security import ROLE_CLIENT, ROLE_SERVER, SecureChannel, derive_key
 from susurra.transport import susurra_transport
 from tests.fakes import FakeAudioLayer, make_fake_audio_pair
 
@@ -61,8 +61,12 @@ def build_channel_pair(cfg: FramingConfig | None = None):
     """
     cfg = cfg or fast_config()
     a_audio, b_audio = make_fake_audio_pair()
-    client_channel = SecureChannel(FrameLink(a_audio, cfg, name="client"), KEY, name="client")
-    server_channel = SecureChannel(FrameLink(b_audio, cfg, name="server"), KEY, name="server")
+    client_channel = SecureChannel(
+        FrameLink(a_audio, cfg, name="client"), KEY, role=ROLE_CLIENT, name="client"
+    )
+    server_channel = SecureChannel(
+        FrameLink(b_audio, cfg, name="server"), KEY, role=ROLE_SERVER, name="server"
+    )
     return a_audio, b_audio, client_channel, server_channel
 
 
@@ -242,3 +246,48 @@ def test_clean_shutdown_leaves_no_dangling_threads():
         after = {t.ident for t in threading.enumerate()}
 
     assert after - before == set(), "susurra_transport left dangling threads behind"
+
+
+# ---------------------------------------------------------------------------
+# 5. A validly-signed envelope whose plaintext fails wire.decompress/JSON
+#    parsing is dropped-and-logged, never forwarded, and the session survives.
+# ---------------------------------------------------------------------------
+
+
+def test_signed_but_unparseable_inbound_is_dropped_and_logged(caplog):
+    """This exercises the anti-poisoning drop branch in `_inbound_pump`
+    directly: unlike `test_garbage_injection_does_not_kill_session` (which
+    forges an unsigned envelope that SecureChannel itself rejects), here the
+    envelope is genuinely authenticated -- real key, real role/direction,
+    real counter -- so it passes SecureChannel and reaches the transport's
+    inbound pump. Its plaintext is simply not something `wire.decompress`
+    can parse (first byte isn't a valid flag), so it must be dropped and
+    logged there, never forwarded to the session's read stream.
+    """
+    cfg = fast_config()
+    _, _, client_channel, server_channel = build_channel_pair(cfg)
+
+    async def run():
+        async with susurra_transport(server_channel) as (server_read, server_write):
+            # Drive the paired client channel directly (bypassing its own
+            # susurra_transport) so we can hand it plaintext that would
+            # never come from a real outbound pump -- just an
+            # authenticated envelope carrying unparseable bytes.
+            client_channel.start(lambda p: None)
+            try:
+                client_channel.send_message(b"not-a-valid-compressed-json-rpc-payload")
+            finally:
+                client_channel.stop()
+
+            with anyio.move_on_after(0.5) as scope:
+                await server_read.receive()
+            assert scope.cancelled_caught, (
+                "an unparseable inbound message must not be forwarded to the "
+                "session's read stream"
+            )
+
+    with caplog.at_level(logging.WARNING, logger="susurra.transport"):
+        anyio.run(run)
+
+    drop_logs = [r for r in caplog.records if "dropping unparseable" in r.message.lower()]
+    assert drop_logs, "expected a drop-and-log line for the unparseable message"

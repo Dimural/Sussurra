@@ -160,8 +160,13 @@ async def susurra_transport(channel: "SecureChannel"):
                     except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                         pass
 
-    channel.start(_on_message)
     try:
+        # channel.start() happens inside this try (not before it) so that a
+        # failure partway through starting the audio backend still runs the
+        # `finally: channel.stop()` below -- otherwise a raised start()
+        # would leak whatever the audio thread/stream it managed to bring
+        # up before failing.
+        channel.start(_on_message)
         async with anyio.create_task_group() as tg:
             tg.start_soon(_inbound_pump)
             tg.start_soon(_outbound_pump)
