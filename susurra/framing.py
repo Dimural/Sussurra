@@ -396,6 +396,25 @@ class FrameLink:
         with self._partial_lock:
             partial = self._partial.get(msg_id)
             if partial is None:
+                if len(self._partial) >= self.config.max_partial_messages:
+                    # Unkeyed CRC means anyone can mint valid-looking DATA
+                    # frames for arbitrary distinct msg_ids; evict the
+                    # oldest partial (cancel its timer) rather than let the
+                    # table grow without bound, so attacker noise can't
+                    # starve a slow legitimate message by exhausting memory
+                    # or leaking Timers.
+                    oldest_msg_id, oldest_partial = next(iter(self._partial.items()))
+                    if oldest_partial.timer is not None:
+                        oldest_partial.timer.cancel()
+                    del self._partial[oldest_msg_id]
+                    logger.warning(
+                        "[%s] max_partial_messages=%d reached; evicted oldest "
+                        "partial msg_id=%d to admit msg_id=%d",
+                        self.name,
+                        self.config.max_partial_messages,
+                        oldest_msg_id,
+                        msg_id,
+                    )
                 partial = _PartialMessage(total=total)
                 self._partial[msg_id] = partial
             elif partial.total != total:

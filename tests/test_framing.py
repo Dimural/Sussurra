@@ -535,3 +535,47 @@ def test_end_to_end_resilience_under_corruption():
     finally:
         a.stop()
         b.stop()
+
+
+# ---------------------------------------------------------------------------
+# 13. Concurrent partial messages are capped (max_partial_messages) -- forged
+#     DATA frames with distinct msg_ids can't grow _partial (and its Timers)
+#     without bound.
+# ---------------------------------------------------------------------------
+
+
+def test_partial_messages_capped_and_oldest_evicted_no_timer_leak():
+    def live_timer_count() -> int:
+        return sum(1 for t in threading.enumerate() if isinstance(t, threading.Timer) and t.is_alive())
+
+    a_audio, b_audio = make_fake_audio_pair()
+    cap = 4
+    cfg = fast_config(max_partial_messages=cap)
+    b = FrameLink(b_audio, cfg, name="b")
+    b.start(lambda payload, msg_id: None)
+    baseline_timers = live_timer_count()
+    try:
+        # Feed far more distinct forged msg_ids (each a lone chunk of a
+        # 2-chunk message, so none ever completes/deletes itself) than the
+        # cap -- models an attacker minting valid-CRC DATA frames with
+        # arbitrary msg_ids, since the CRC is unkeyed.
+        num_forged = cap * 5
+        for msg_id in range(num_forged):
+            frame = pack_frame(FrameType.DATA, msg_id=msg_id, seq=0, total=2, body=b"x")
+            a_audio.send(frame)
+        time.sleep(0.3)
+
+        with b._partial_lock:
+            assert len(b._partial) <= cap
+            # The most recently admitted msg_ids should have survived;
+            # the earliest ones should have been evicted (oldest-first).
+            assert (num_forged - 1) in b._partial
+            assert 0 not in b._partial
+
+        # No leaked Timers from evicted partials: at most `cap` new Timer
+        # threads should be alive beyond whatever baseline existed already
+        # (evicted partials' timers were cancelled, not just forgotten).
+        assert live_timer_count() - baseline_timers <= cap
+    finally:
+        a_audio.stop()
+        b.stop()
