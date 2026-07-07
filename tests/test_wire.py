@@ -129,6 +129,36 @@ def test_compress_decompress_binary_bytes():
     assert decompressed == data
 
 
+def test_compress_decompress_round_trip_with_embedded_null_byte():
+    """0x00 is the raw-fallback flag value, but only at position 0 of the
+    *compressed* output. 0x00 is not a control byte (0x01-0x1F) and not a
+    substitution token (0x01-0x16), so an embedded 0x00 anywhere inside the
+    input payload itself must still round-trip untouched, on both the
+    substitution and raw-fallback paths.
+    """
+    with_phrase = b'{"jsonrpc":"2.0",\x00"id":1}\x00\x00trailing'
+    assert decompress(compress(with_phrase)) == with_phrase
+
+    with_control_byte = b"\x00hello\x05world\x00"  # 0x05 forces raw fallback
+    compressed = compress(with_control_byte)
+    assert compressed[0] == 0x00
+    assert decompress(compressed) == with_control_byte
+
+
+@pytest.mark.parametrize("seed", [1, 7, 42, 999, 2024, 13_337, 999_999])
+def test_compress_decompress_round_trip_varied_random_inputs(seed):
+    """Round-trip holds and the never-expand guarantee is respected across a
+    much wider spread of seeds/sizes than the two fixed-seed tests above
+    (which only ever exercised seed 42 @ 100B and seed 123 @ <=200B)."""
+    rng = random.Random(seed)
+    size = rng.randint(1, 2000)
+    data = bytes(rng.randint(0, 255) for _ in range(size))
+
+    compressed = compress(data)
+    assert decompress(compressed) == data
+    assert len(compressed) <= len(data) + 1
+
+
 def test_compress_decompress_json_with_no_phrases():
     """JSON string with no common phrases compresses to fallback."""
     json_str = '{"a":1,"b":2,"c":3}'
