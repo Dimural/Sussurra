@@ -19,7 +19,7 @@ from mcp import ClientSession
 from susurra import demo_tools
 from susurra.demo_tools import build_demo_server
 from susurra.framing import FrameLink
-from susurra.security import SecureChannel, derive_key
+from susurra.security import ROLE_CLIENT, SecureChannel, derive_key
 from susurra.server import build_arg_parser, run_server
 from susurra.transport import susurra_transport
 from tests.fakes import make_fake_audio_pair
@@ -76,6 +76,21 @@ def test_weather_formats_open_meteo_response(monkeypatch):
 
     result = anyio.run(demo_tools.weather, 52.5, 13.4)
     assert result == "14.2°C, wind 8.0 km/h"
+
+
+def test_btc_price_rejects_malformed_currency_no_request_made(monkeypatch):
+    def factory() -> httpx.Client:
+        raise AssertionError("no HTTP request should be made for a bad currency code")
+
+    # Validation must short-circuit before any fetch; an assert-if-called
+    # factory is a belt-and-braces guard against a currency string like
+    # "usd/evil" or "USD;DROP" ever reaching the interpolated URL.
+    monkeypatch.setattr(demo_tools, "_http_client_factory", factory)
+
+    for bad in ("US", "USDD", "12A", "usd/evil", "USD;DROP", ""):
+        result = anyio.run(demo_tools.btc_price, bad)
+        assert result.startswith("error:")
+        assert "currency" in result
 
 
 def test_btc_price_http_error_returns_error_string_not_raise(monkeypatch):
@@ -146,7 +161,9 @@ def test_full_hot_side_stack_serves_the_demo_tools(monkeypatch):
 
     cfg = fast_config()
     a_audio, b_audio = make_fake_audio_pair()
-    client_channel = SecureChannel(FrameLink(a_audio, cfg, name="client"), KEY, name="client")
+    client_channel = SecureChannel(
+        FrameLink(a_audio, cfg, name="client"), KEY, role=ROLE_CLIENT, name="client"
+    )
 
     async def scenario():
         async with susurra_transport(client_channel) as (client_read, client_write):
@@ -175,6 +192,52 @@ def test_build_demo_server_exposes_only_the_two_tools():
     server = build_demo_server()
     tool_names = sorted(server._tool_manager._tools.keys())
     assert tool_names == ["btc_price", "weather"]
+
+
+def test_approval_wrapped_tools_still_expose_real_input_schema():
+    """`_with_approval` wraps each tool in `async def wrapped(**kwargs)`, and
+    relies on `functools.wraps` setting `__wrapped__` so `inspect.signature`
+    (which FastMCP uses to build `inputSchema`) follows through to the real
+    function's parameters. If that ever regressed (e.g. an SDK change
+    stopped following `__wrapped__`, or the wrapper's own signature were
+    used instead), every tool behind `require_approval=True` would silently
+    degrade to a generic kwargs blob instead of its real schema -- exactly
+    the kind of thing an LLM agent depends on to know what arguments a tool
+    takes. Runs over the full fake stack so it's `list_tools()` as an actual
+    client would see it, not just `build_demo_server` inspected directly.
+    """
+    cfg = fast_config()
+    a_audio, b_audio = make_fake_audio_pair()
+    client_channel = SecureChannel(
+        FrameLink(a_audio, cfg, name="client"), KEY, role=ROLE_CLIENT, name="client"
+    )
+
+    async def scenario():
+        async with susurra_transport(client_channel) as (client_read, client_write):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(
+                    functools.partial(
+                        run_server, b_audio, KEY, require_approval=True, framing_config=cfg
+                    )
+                )
+
+                async with ClientSession(client_read, client_write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+
+                tg.cancel_scope.cancel()
+
+        return {t.name: t.inputSchema for t in tools.tools}
+
+    schemas = anyio.run(scenario)
+
+    assert set(schemas.keys()) == {"btc_price", "weather"}
+    # Real per-tool parameter names, not a generic **kwargs blob.
+    assert set(schemas["btc_price"]["properties"].keys()) == {"currency"}
+    assert schemas["btc_price"]["properties"]["currency"]["type"] == "string"
+    assert set(schemas["weather"]["properties"].keys()) == {"latitude", "longitude"}
+    assert schemas["weather"]["properties"]["latitude"]["type"] == "number"
+    assert schemas["weather"]["properties"]["longitude"]["type"] == "number"
 
 
 # ---------------------------------------------------------------------------

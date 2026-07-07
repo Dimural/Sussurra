@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 from typing import Callable
 
 import anyio
@@ -37,6 +38,11 @@ logger = logging.getLogger("susurra.tools")
 
 _HTTP_TIMEOUT_S = 10.0
 _MAX_ERROR_LEN = 80
+
+# A currency code is an ISO-4217-shaped 3-letter contract; anything else is
+# rejected outright rather than interpolated into the Coinbase URL unescaped
+# (currency.upper() previously went straight into an f-string).
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 def _default_http_client() -> httpx.Client:
@@ -75,6 +81,8 @@ async def _fetch_json(url: str) -> dict:
 async def btc_price(currency: str = "USD") -> str:
     """Live BTC spot price from Coinbase."""
     currency = currency.upper()
+    if not _CURRENCY_RE.match(currency):
+        return f"error: currency must be a 3-letter code, got {currency!r}"
     url = f"https://api.coinbase.com/v2/prices/BTC-{currency}/spot"
     try:
         data = await _fetch_json(url)
