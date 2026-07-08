@@ -8,7 +8,9 @@ dist/
 build/
 
 # Never commit markdown, planning, or Claude files
+# (sole exception: README.md — it's the public face of the repo)
 *.md
+!README.md
 CLAUDE.md
 .claude/
 .superpowers/
